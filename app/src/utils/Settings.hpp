@@ -4,6 +4,7 @@
 #include <borealis.hpp>
 #include <map>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -69,9 +70,25 @@ struct Host {
     }
 };
 
+inline unsigned short address_port(const std::string& address) {
+    const auto firstColon = address.find(':');
+    if (firstColon == std::string::npos ||
+        address.find(':', firstColon + 1) != std::string::npos) {
+        return 47989;
+    }
+
+    const int port = std::atoi(address.substr(firstColon + 1).c_str());
+    return (port > 0 && port <= 65535) ? static_cast<unsigned short>(port)
+                                       : 47989;
+}
+
+inline unsigned short host_port(const Host& host) {
+    return address_port(host.preferred_address());
+}
+
 inline bool hosts_match(const Host& lhs, const Host& rhs) {
     if (!lhs.mac.empty() && !rhs.mac.empty())
-        return lhs.mac == rhs.mac;
+        return lhs.mac == rhs.mac && host_port(lhs) == host_port(rhs);
 
     for (const auto& address : lhs.connection_addresses()) {
         if (rhs.has_address(address))

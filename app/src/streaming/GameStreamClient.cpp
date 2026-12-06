@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <map>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -62,7 +64,7 @@ void rebind_server_info(SERVER_DATA& server) {
 
 std::string host_key(const Host& host) {
     if (!host.mac.empty()) {
-        return "mac:" + host.mac;
+        return "mac:" + host.mac + ":" + std::to_string(host_port(host));
     }
     if (!host.address.empty()) {
         return "address:" + host.address;
@@ -388,7 +390,7 @@ bool GameStreamClient::can_find_host() {
 static std::atomic_uint64_t findHostsGeneration = 0;
 
 struct MdnsSearchContext {
-    std::string foundHost;
+    std::map<std::string, std::set<uint16_t>> endpoints;
 };
 
 std::string get_ip_str(const struct sockaddr *addr)
@@ -420,8 +422,22 @@ static int mdns_discovery_callback(int sock, const struct sockaddr* from, size_t
                                    size_t record_length, void* user_data)
 {
     auto* context = static_cast<MdnsSearchContext*>(user_data);
-    if (type == MDNS_RECORDTYPE_A) {
-        context->foundHost = get_ip_str(from);
+    if (type == MDNS_RECORDTYPE_SRV) {
+        char nameBuffer[256] = {};
+        const mdns_record_srv_t srv = mdns_record_parse_srv(
+            data, size, record_offset, record_length, nameBuffer, sizeof(nameBuffer));
+        const std::string ip = get_ip_str(from);
+        if (!ip.empty()) {
+            auto& ports = context->endpoints[ip];
+            if (srv.port != 0) {
+                ports.insert(srv.port);
+            }
+        }
+    } else if (type == MDNS_RECORDTYPE_A) {
+        const std::string ip = get_ip_str(from);
+        if (!ip.empty()) {
+            context->endpoints[ip];
+        }
     }
     return 0;
 }
@@ -434,6 +450,7 @@ void GameStreamClient::find_hosts(ServerCallback<std::vector<Host>>& callback) {
         };
 
         std::vector<Host> foundHosts;
+        std::set<std::string> probedAddresses;
         MdnsSearchContext searchContext;
         size_t capacity = 2048;
         std::vector<uint8_t> buffer(capacity);
@@ -441,6 +458,14 @@ void GameStreamClient::find_hosts(ServerCallback<std::vector<Host>>& callback) {
 
         int sock = mdns_socket_open_ipv4(nullptr);
         if (sock < 0) {
+            brls::sync([callback, generation] {
+                if (generation != findHostsGeneration.load()) {
+                    return;
+                }
+
+                callback(GSResult<std::vector<Host>>::failure(
+                        "discovery_manager/no_ip"_i18n));
+            });
             return;
         }
 
@@ -473,7 +498,7 @@ void GameStreamClient::find_hosts(ServerCallback<std::vector<Host>>& callback) {
 
         int empty_cnt = 0;
         while (!isCancelled()) {
-            searchContext.foundHost.clear();
+            searchContext.endpoints.clear();
             records = mdns_query_recv(sock, buffer.data(), capacity, mdns_discovery_callback, &searchContext, 0);
             if (isCancelled()) {
                 break;
@@ -484,31 +509,50 @@ void GameStreamClient::find_hosts(ServerCallback<std::vector<Host>>& callback) {
             } else {
                 empty_cnt = 0;
 
-                if (searchContext.foundHost.empty()) {
+                if (searchContext.endpoints.empty()) {
                     continue;
                 }
 
-                SERVER_DATA server_data;
+                for (const auto& entry : searchContext.endpoints) {
+                    const std::string& ip = entry.first;
+                    std::set<uint16_t> ports = entry.second;
+                    if (ports.empty()) {
+                        ports.insert(47989);
+                    }
 
-                int status = gs_init(&server_data, searchContext.foundHost);
-                if (status == GS_OK) {
-                    Host host;
-                    host.address = searchContext.foundHost;
-                    host.remoteAddress =
-                        GameStreamClient::external_address_for_mdns(host.address);
-                    host.hostname = server_data.hostname;
-                    host.mac = server_data.mac;
-                    merge_discovered_host(foundHosts, host);
-
-                    auto hostsSnapshot = foundHosts;
-
-                    brls::sync([callback, hostsSnapshot, generation] {
-                        if (generation != findHostsGeneration.load()) {
-                            return;
+                    for (uint16_t port : ports) {
+                        if (isCancelled()) {
+                            break;
                         }
 
-                        callback(GSResult<std::vector<Host>>::success(hostsSnapshot));
-                    });
+                        const std::string candidate =
+                            (port == 47989) ? ip : fmt::format("{}:{}", ip, port);
+                        if (!probedAddresses.insert(candidate).second) {
+                            continue;
+                        }
+
+                        SERVER_DATA server_data{};
+                        int status = gs_init(&server_data, candidate);
+                        if (status == GS_OK) {
+                            Host host;
+                            host.address = candidate;
+                            host.remoteAddress =
+                                GameStreamClient::external_address_for_mdns(host.address);
+                            host.hostname = server_data.hostname;
+                            host.mac = server_data.mac;
+                            merge_discovered_host(foundHosts, host);
+
+                            auto hostsSnapshot = foundHosts;
+
+                            brls::sync([callback, hostsSnapshot, generation] {
+                                if (generation != findHostsGeneration.load()) {
+                                    return;
+                                }
+
+                                callback(GSResult<std::vector<Host>>::success(hostsSnapshot));
+                            });
+                        }
+                    }
                 }
             }
             // wait 30sec after last receive
@@ -517,6 +561,17 @@ void GameStreamClient::find_hosts(ServerCallback<std::vector<Host>>& callback) {
             }
 
             retro_sleep(500);
+        }
+
+        if (!isCancelled() && foundHosts.empty()) {
+            brls::sync([callback, generation] {
+                if (generation != findHostsGeneration.load()) {
+                    return;
+                }
+
+                callback(GSResult<std::vector<Host>>::failure(
+                        "discovery_manager/no_host"_i18n));
+            });
         }
 
         closeSocket();
@@ -577,7 +632,10 @@ void GameStreamClient::cache_server_data(const std::string& address,
     m_server_data[address] = data;
     rebind_server_info(m_server_data[address]);
     if (!data.mac.empty()) {
-        m_active_addresses["mac:" + data.mac] = address;
+        const unsigned short port =
+            data.httpPort ? data.httpPort : address_port(address);
+        m_active_addresses["mac:" + data.mac + ":" + std::to_string(port)] =
+            address;
     }
 }
 
