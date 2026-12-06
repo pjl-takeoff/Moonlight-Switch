@@ -374,6 +374,27 @@ SettingsTab::SettingsTab() {
             Settings::instance().use_hw_decoding(),
         [](bool value) { Settings::instance().set_use_hw_decoding(value); });
 
+    std::vector<int> queueSizes = {1, 2, 3};
+    std::vector<std::string> queueLabels = {
+        "settings/frames_queue_1"_i18n,
+        "settings/frames_queue_2"_i18n,
+        "settings/frames_queue_3"_i18n,
+    };
+    int currentQueue = Settings::instance().frames_queue_size();
+    int selectedQueue = 2;
+    if (currentQueue <= 1) {
+        selectedQueue = 0;
+    } else if (currentQueue == 2) {
+        selectedQueue = 1;
+    }
+    framesQueueSize->init(
+        "settings/frames_queue_size"_i18n, queueLabels, selectedQueue,
+        [queueSizes](int selected) {
+            if (selected >= 0 && selected < (int)queueSizes.size()) {
+                Settings::instance().set_frames_queue_size(queueSizes[selected]);
+            }
+        });
+
 #if defined(__SWITCH2__)
     hwDecoding->setEnabled(Settings::instance().video_codec() != H265);
 #elif defined(__linux__) && defined(PLATFORM_DESKTOP)
