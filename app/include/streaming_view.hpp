@@ -56,6 +56,10 @@ class StreamingView : public brls::Box {
     bool windowFocused = true;
 
     void onWindowFocusChanged(bool focused);
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    void applySwitch1StreamingHooks();
+    void clearSwitch1StreamingHooks();
+#endif
 
     std::string buildStatsText();
     std::string statsText;

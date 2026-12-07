@@ -21,6 +21,11 @@ constexpr float STICK_SCROLL_DEADZONE = 0.2f;
 constexpr float MOONLIGHT_WHEEL_DELTA = 120.0f;
 constexpr auto DESKTOP_SCROLL_GESTURE_TIMEOUT =
     std::chrono::milliseconds(600);
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+// Horizon OS priorities (lower = higher): 0x20 main, 0x26 net RX/TX, 0x28 decode/input, 0x2C default.
+constexpr u32 kSwitchInputPollThreadPriority = 0x28;
+constexpr auto kSwitchInputPollInterval = std::chrono::milliseconds(5);
+#endif
 
 float applyStickScrollDeadzone(float axis, float configuredDeadzone) {
     float deadzone = std::fmax(STICK_SCROLL_DEADZONE, configuredDeadzone);
@@ -223,7 +228,77 @@ void MoonlightInputManager::sendRelativeMouseMove(brls::Point offset) {
     LiSendMouseMoveEvent(deltaX, deltaY);
 }
 
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+MoonlightInputManager::~MoonlightInputManager() {
+    stopControllerPollThread();
+}
+
+void MoonlightInputManager::startControllerPollThread() {
+    std::lock_guard<std::mutex> lifecycleLock(m_poll_lifecycle_mutex);
+    if (m_poll_thread.joinable()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> waitLock(m_poll_thread_mutex);
+        m_poll_thread_running = true;
+    }
+    m_poll_thread = std::thread(&MoonlightInputManager::controllerPollThreadLoop, this);
+}
+
+void MoonlightInputManager::stopControllerPollThread() {
+    std::lock_guard<std::mutex> lifecycleLock(m_poll_lifecycle_mutex);
+    if (!m_poll_thread.joinable()) {
+        m_poll_thread_running = false;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> waitLock(m_poll_thread_mutex);
+        m_poll_thread_running = false;
+    }
+    m_poll_thread_cv.notify_all();
+    m_poll_thread.join();
+}
+
+void MoonlightInputManager::controllerPollThreadLoop() {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, kSwitchInputPollThreadPriority);
+
+    auto nextWake = std::chrono::steady_clock::now();
+    while (m_poll_thread_running) {
+        {
+            std::lock_guard<std::mutex> lock(m_controller_mutex);
+            if (inputEnabled) {
+                if (m_controller_send_allowed) {
+                    handleControllers(m_special_key);
+                }
+                if (auto* platform = brls::Application::getPlatform()) {
+                    if (auto* switchInput = static_cast<brls::SwitchInputManager*>(
+                            platform->getInputManager())) {
+                        switchInput->pollControllerSensors();
+                    }
+                }
+            }
+        }
+
+        nextWake += kSwitchInputPollInterval;
+        const auto now = std::chrono::steady_clock::now();
+        if (nextWake <= now) {
+            nextWake = now + kSwitchInputPollInterval;
+        }
+
+        std::unique_lock<std::mutex> lock(m_poll_thread_mutex);
+        if (m_poll_thread_cv.wait_until(lock, nextWake, [this] {
+                return !m_poll_thread_running;
+            })) {
+            break;
+        }
+    }
+}
+#endif
+
 void MoonlightInputManager::reloadButtonMappingLayout() {
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    std::lock_guard<std::mutex> lock(m_controller_mutex);
+#endif
     KeyMappingLayout layout = (*Settings::instance().get_mapping_laouts())
         [Settings::instance().get_current_mapping_layout()];
     for (int i = 0; i < _BUTTON_MAX; i++) {
@@ -285,6 +360,10 @@ void MoonlightInputManager::handleRumbleTriggers(uint16_t controllerNumber,
 }
 
 void MoonlightInputManager::dropInput() {
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    std::lock_guard<std::mutex> lock(m_controller_mutex);
+    m_special_key = false;
+#endif
     if (inputDropped)
         return;
 
@@ -313,11 +392,17 @@ void MoonlightInputManager::dropInput() {
     }
 
     for (short i = 0; i < controllersCount; i++) {
-        res &= LiSendMultiControllerEvent(
+        const bool sent = LiSendMultiControllerEvent(
                    i, controllersToMap(), gamepadState.buttonFlags,
                    gamepadState.leftTrigger, gamepadState.rightTrigger,
                    gamepadState.leftStickX, gamepadState.leftStickY,
                    gamepadState.rightStickX, gamepadState.rightStickY) == 0;
+        res &= sent;
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+        if (sent) {
+            lastGamepadStates[i] = gamepadState;
+        }
+#endif
     }
 
     // Drop touchscreen mouse state
@@ -343,7 +428,9 @@ GamepadState MoonlightInputManager::getControllerState(int controllerNum,
     brls::ControllerState rawController{};
     brls::ControllerState controller{};
 
+#if !defined(PLATFORM_SWITCH) || defined(__SWITCH2__)
     brls::Application::setSwapHalfJoyconStickToDpad(Settings::instance().swap_joycon_stick_to_dpad());
+#endif
     brls::Application::getPlatform()->getInputManager()->updateControllerState(&rawController, controllerNum);
 #ifdef __SWITCH__
     auto* switchInput = static_cast<brls::SwitchInputManager*>(brls::Application::getPlatform()->getInputManager());
@@ -486,6 +573,9 @@ void MoonlightInputManager::handleControllers(bool specialKey) {
 
         if (newStream || !gamepadState.is_equal(lastGamepadStates[i])) {
             lastGamepadStates[i] = gamepadState;
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+            inputDropped = false;
+#endif
 
             if (LiSendMultiControllerEvent(
                     i, mappedControllersCount, gamepadState.buttonFlags,
@@ -508,7 +598,17 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
             ->updateUnifiedControllerState(&rawController);
     brls::Application::getPlatform()->getInputManager()->updateMouseStates(
             &mouse);
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    {
+        std::lock_guard<std::mutex> lock(m_controller_mutex);
+        brls::Application::setSwapHalfJoyconStickToDpad(
+            Settings::instance().swap_joycon_stick_to_dpad());
+        m_controller_send_allowed = true;
+        controller = mapController(rawController);
+    }
+#else
     controller = mapController(rawController);
+#endif
 
     std::vector<brls::RawTouchState> states;
     brls::Application::getPlatform()->getInputManager()->updateTouchStates(&states);
@@ -516,7 +616,17 @@ void MoonlightInputManager::handleInput(bool ignoreTouch) {
     //Do not use gamepad for mouse controll assist if touchscreen mode enabled
     bool specialKey = !ignoreTouch && !Settings::instance().touchscreen_mouse_mode() && states.size() == 1;
 
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    m_special_key = specialKey;
+    if (!m_poll_thread_running) {
+        std::lock_guard<std::mutex> lock(m_controller_mutex);
+        if (inputEnabled && m_controller_send_allowed) {
+            handleControllers(specialKey);
+        }
+    }
+#else
     handleControllers(specialKey);
+#endif
 
     float stickScrolling = 0;
     if (specialKey) {

@@ -12,6 +12,11 @@
 #include <borealis.hpp>
 #include <atomic>
 #include <chrono>
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#endif
 #include <optional>
 
 // Moonlight ready gamepad
@@ -52,6 +57,18 @@ struct RumbleValues {
 class MoonlightInputManager : public Singleton<MoonlightInputManager> {
   public:
     MoonlightInputManager();
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    ~MoonlightInputManager();
+    void startControllerPollThread();
+    void stopControllerPollThread();
+    void setControllerSendAllowed(bool allowed) {
+        if (m_controller_send_allowed == allowed) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_controller_mutex);
+        m_controller_send_allowed = allowed;
+    }
+#endif
     void dropInput();
     void resetControllerState() { resetControllers = true; }
     void handleInput(bool ignoreTouch = false);
@@ -60,7 +77,12 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
     void handleRumbleTriggers(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor);
     void updateTouchScreenPanDelta(brls::PanGestureStatus panStatus);
     void reloadButtonMappingLayout();
-    void setInputEnabled(bool enabled) { inputEnabled = enabled; }
+    void setInputEnabled(bool enabled) {
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+        std::lock_guard<std::mutex> lock(m_controller_mutex);
+#endif
+        inputEnabled = enabled;
+    }
     static void leftMouseClick();
     static void rightMouseClick();
 
@@ -88,10 +110,22 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
     unsigned pendingHorizontalScrollEvents = 0;
     DesktopScrollAxis desktopScrollAxis = DesktopScrollAxis::None;
     std::chrono::steady_clock::time_point lastDesktopScrollEvent;
-    bool inputDropped = false;
-    bool inputEnabled = true;
-    std::atomic<bool> resetControllers = true;
+    std::atomic<bool> inputDropped{false};
+    std::atomic<bool> inputEnabled{true};
+    std::atomic<bool> resetControllers{true};
     int announcedControllerCount = -1;
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    std::mutex m_controller_mutex;
+    std::mutex m_poll_lifecycle_mutex;
+    std::mutex m_poll_thread_mutex;
+    std::condition_variable m_poll_thread_cv;
+    std::thread m_poll_thread;
+    std::atomic<bool> m_poll_thread_running{false};
+    std::atomic<bool> m_controller_send_allowed{true};
+    std::atomic<bool> m_special_key{false};
+
+    void controllerPollThreadLoop();
+#endif
 
     brls::ControllerState mapController(brls::ControllerState controller);
     static short glfwKeyToVKKey(brls::BrlsKeyboardScancode key);

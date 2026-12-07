@@ -268,6 +268,29 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
             });
 }
 
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+// Bounded pre-frame wait inside a 16.7 ms (60 Hz) frame budget.
+constexpr auto kSwitch1PreFrameWaitTimeout = std::chrono::milliseconds(6);
+
+void StreamingView::applySwitch1StreamingHooks() {
+    if (Settings::instance().frames_queue_size() <= 1) {
+        Application::setPreFrameHook([] {
+            AVFrameHolder::instance().waitForFrame(kSwitch1PreFrameWaitTimeout);
+        });
+    } else {
+        Application::setPreFrameHook(nullptr);
+    }
+    MoonlightInputManager::instance().startControllerPollThread();
+}
+
+void StreamingView::clearSwitch1StreamingHooks() {
+    Application::setPreFrameHook(nullptr);
+    AVFrameHolder::instance().wakeWaiters();
+    MoonlightInputManager::instance().stopControllerPollThread();
+    MoonlightInputManager::instance().setControllerSendAllowed(true);
+}
+#endif
+
 void StreamingView::onFocusGained() {
 #ifdef __SWITCH2__
     if (auto* context = Switch2VulkanContext::current())
@@ -276,6 +299,14 @@ void StreamingView::onFocusGained() {
     Box::onFocusGained();
 
     MoonlightInputManager::instance().setInputEnabled(true);
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    Application::setSwapHalfJoyconStickToDpad(
+        Settings::instance().swap_joycon_stick_to_dpad());
+    MoonlightInputManager::instance().setControllerSendAllowed(false);
+    if (windowFocused && !terminated) {
+        applySwitch1StreamingHooks();
+    }
+#endif
 
     if (!blocked) {
         blocked = true;
@@ -287,6 +318,12 @@ void StreamingView::onFocusGained() {
     delay(300, [ASYNC_TOKEN]() {
         ASYNC_RELEASE
         this->tempInputLock = false;
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+        if (this->session && this->session->is_active() && this->focused &&
+            this->windowFocused && !this->terminated) {
+            MoonlightInputManager::instance().setControllerSendAllowed(true);
+        }
+#endif
     });
 
     Application::getPlatform()->getInputManager()->setPointerLock(true);
@@ -305,6 +342,9 @@ void StreamingView::onFocusLost() {
     Box::onFocusLost();
 
     MoonlightInputManager::instance().setInputEnabled(false);
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    clearSwitch1StreamingHooks();
+#endif
     MoonlightInputManager::instance().dropInput();
 
     if (blocked) {
@@ -332,7 +372,19 @@ void StreamingView::onWindowFocusChanged(bool focused) {
     if (!focused) {
         // HOME menu or console sleep: stop sending input and stop rendering
         // before the graphics service goes away underneath the session.
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+        clearSwitch1StreamingHooks();
+#endif
         MoonlightInputManager::instance().dropInput();
+    } else {
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+        if (this->focused && !terminated) {
+            if (session && !session->is_active()) {
+                MoonlightInputManager::instance().setControllerSendAllowed(false);
+            }
+            applySwitch1StreamingHooks();
+        }
+#endif
     }
 
     session->set_suspended(!focused);
@@ -354,7 +406,11 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
 
     session->draw(vg, (int) width, (int) height);
 
-    if (!tempInputLock && session->is_active())
+    const bool allowInput = !tempInputLock && session->is_active();
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    MoonlightInputManager::instance().setControllerSendAllowed(allowInput);
+#endif
+    if (allowInput)
         handleInput();
     handleOverlayCombo();
     handleMouseInputCombo();
@@ -506,6 +562,9 @@ void StreamingView::terminate(bool terminateApp) {
         return;
     terminated = true;
 
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    clearSwitch1StreamingHooks();
+#endif
     session->stop(terminateApp);
 
     int controllersCount = Application::getPlatform()->getInputManager()->getControllersConnectedCount();
@@ -672,6 +731,9 @@ StreamingView::~StreamingView() {
 #ifdef __SWITCH2__
     if (auto* context = Switch2VulkanContext::current())
         context->setFrameDriven(false);
+#endif
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    clearSwitch1StreamingHooks();
 #endif
 #ifdef PLATFORM_TVOS
     updatePreferredDisplayMode(false);
