@@ -273,6 +273,8 @@ StreamingView::StreamingView(const Host& host, const AppInfo& app) : host(host),
 constexpr auto kSwitch1PreFrameWaitTimeout = std::chrono::milliseconds(6);
 
 void StreamingView::applySwitch1StreamingHooks() {
+    MoonlightInputManager::instance().setControllerSendAllowed(
+        !tempInputLock && session && session->is_active());
     if (Settings::instance().frames_queue_size() <= 1) {
         Application::setPreFrameHook([] {
             AVFrameHolder::instance().waitForFrame(kSwitch1PreFrameWaitTimeout);
@@ -287,7 +289,7 @@ void StreamingView::clearSwitch1StreamingHooks() {
     Application::setPreFrameHook(nullptr);
     AVFrameHolder::instance().wakeWaiters();
     MoonlightInputManager::instance().stopControllerPollThread();
-    MoonlightInputManager::instance().setControllerSendAllowed(true);
+    MoonlightInputManager::instance().setControllerSendAllowed(false);
 }
 #endif
 
@@ -299,14 +301,6 @@ void StreamingView::onFocusGained() {
     Box::onFocusGained();
 
     MoonlightInputManager::instance().setInputEnabled(true);
-#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
-    Application::setSwapHalfJoyconStickToDpad(
-        Settings::instance().swap_joycon_stick_to_dpad());
-    MoonlightInputManager::instance().setControllerSendAllowed(false);
-    if (windowFocused && !terminated) {
-        applySwitch1StreamingHooks();
-    }
-#endif
 
     if (!blocked) {
         blocked = true;
@@ -314,16 +308,15 @@ void StreamingView::onFocusGained() {
     }
 
     tempInputLock = true;
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    if (windowFocused && !terminated) {
+        applySwitch1StreamingHooks();
+    }
+#endif
     ASYNC_RETAIN
     delay(300, [ASYNC_TOKEN]() {
         ASYNC_RELEASE
         this->tempInputLock = false;
-#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
-        if (this->session && this->session->is_active() && this->focused &&
-            this->windowFocused && !this->terminated) {
-            MoonlightInputManager::instance().setControllerSendAllowed(true);
-        }
-#endif
     });
 
     Application::getPlatform()->getInputManager()->setPointerLock(true);
@@ -379,9 +372,6 @@ void StreamingView::onWindowFocusChanged(bool focused) {
     } else {
 #if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
         if (this->focused && !terminated) {
-            if (session && !session->is_active()) {
-                MoonlightInputManager::instance().setControllerSendAllowed(false);
-            }
             applySwitch1StreamingHooks();
         }
 #endif
@@ -406,12 +396,14 @@ void StreamingView::draw(NVGcontext* vg, float x, float y, float width,
 
     session->draw(vg, (int) width, (int) height);
 
-    const bool allowInput = !tempInputLock && session->is_active();
-#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
-    MoonlightInputManager::instance().setControllerSendAllowed(allowInput);
-#endif
-    if (allowInput)
+    if (!tempInputLock && session->is_active()) {
         handleInput();
+    }
+#if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
+    else {
+        MoonlightInputManager::instance().setControllerSendAllowed(false);
+    }
+#endif
     handleOverlayCombo();
     handleMouseInputCombo();
 

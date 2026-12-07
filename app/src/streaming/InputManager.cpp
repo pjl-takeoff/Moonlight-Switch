@@ -234,36 +234,26 @@ MoonlightInputManager::~MoonlightInputManager() {
 }
 
 void MoonlightInputManager::startControllerPollThread() {
-    std::lock_guard<std::mutex> lifecycleLock(m_poll_lifecycle_mutex);
+    std::lock_guard<std::mutex> lock(m_poll_lifecycle_mutex);
     if (m_poll_thread.joinable()) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> waitLock(m_poll_thread_mutex);
-        m_poll_thread_running = true;
-    }
-    m_poll_thread = std::thread(&MoonlightInputManager::controllerPollThreadLoop, this);
+    m_poll_thread = std::jthread(
+        [this](std::stop_token stopToken) { controllerPollThreadLoop(stopToken); });
+    m_poll_thread_running = true;
 }
 
 void MoonlightInputManager::stopControllerPollThread() {
-    std::lock_guard<std::mutex> lifecycleLock(m_poll_lifecycle_mutex);
-    if (!m_poll_thread.joinable()) {
-        m_poll_thread_running = false;
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> waitLock(m_poll_thread_mutex);
-        m_poll_thread_running = false;
-    }
-    m_poll_thread_cv.notify_all();
-    m_poll_thread.join();
+    std::lock_guard<std::mutex> lock(m_poll_lifecycle_mutex);
+    m_poll_thread = {};
+    m_poll_thread_running = false;
 }
 
-void MoonlightInputManager::controllerPollThreadLoop() {
+void MoonlightInputManager::controllerPollThreadLoop(std::stop_token stopToken) {
     svcSetThreadPriority(CUR_THREAD_HANDLE, kSwitchInputPollThreadPriority);
 
     auto nextWake = std::chrono::steady_clock::now();
-    while (m_poll_thread_running) {
+    while (!stopToken.stop_requested()) {
         {
             std::lock_guard<std::mutex> lock(m_controller_mutex);
             if (inputEnabled) {
@@ -271,9 +261,9 @@ void MoonlightInputManager::controllerPollThreadLoop() {
                     handleControllers(m_special_key);
                 }
                 if (auto* platform = brls::Application::getPlatform()) {
-                    if (auto* switchInput = static_cast<brls::SwitchInputManager*>(
-                            platform->getInputManager())) {
-                        switchInput->pollControllerSensors();
+                    if (auto* input = platform->getInputManager()) {
+                        static_cast<brls::SwitchInputManager*>(input)
+                            ->pollControllerSensors();
                     }
                 }
             }
@@ -284,13 +274,7 @@ void MoonlightInputManager::controllerPollThreadLoop() {
         if (nextWake <= now) {
             nextWake = now + kSwitchInputPollInterval;
         }
-
-        std::unique_lock<std::mutex> lock(m_poll_thread_mutex);
-        if (m_poll_thread_cv.wait_until(lock, nextWake, [this] {
-                return !m_poll_thread_running;
-            })) {
-            break;
-        }
+        std::this_thread::sleep_until(nextWake);
     }
 }
 #endif

@@ -13,8 +13,8 @@
 #include <atomic>
 #include <chrono>
 #if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
-#include <condition_variable>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 #endif
 #include <optional>
@@ -117,14 +117,12 @@ class MoonlightInputManager : public Singleton<MoonlightInputManager> {
 #if defined(PLATFORM_SWITCH) && !defined(__SWITCH2__)
     std::mutex m_controller_mutex;
     std::mutex m_poll_lifecycle_mutex;
-    std::mutex m_poll_thread_mutex;
-    std::condition_variable m_poll_thread_cv;
-    std::thread m_poll_thread;
     std::atomic<bool> m_poll_thread_running{false};
     std::atomic<bool> m_controller_send_allowed{true};
     std::atomic<bool> m_special_key{false};
+    std::jthread m_poll_thread;
 
-    void controllerPollThreadLoop();
+    void controllerPollThreadLoop(std::stop_token stopToken);
 #endif
 
     brls::ControllerState mapController(brls::ControllerState controller);

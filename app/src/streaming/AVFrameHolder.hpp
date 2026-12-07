@@ -51,7 +51,7 @@ private:
     bool pushTransferredLocked(AVFrame* item);
     void recordArrivalLocked(std::chrono::steady_clock::time_point now);
     void resetArrivalRateEstimatorLocked();
-    void trimToPlayoutWindowLocked();
+    void trimQueueLocked(size_t& reasonStat);
     size_t limit = 0;
     std::queue<AVFrame*> queue;
     std::queue<AVFrame*> freeQueue;

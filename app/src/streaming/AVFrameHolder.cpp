@@ -154,7 +154,7 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
         // Resume immediately after a real miss. If latency has reached the
         // hard limit, discard the stale backlog once instead of repeatedly
         // overflowing the oldest frame while playback remains frozen.
-        trimToPlayoutWindowLocked();
+        trimQueueLocked(pacingSkipStat);
         if (backlogResync) {
             resetArrivalRateEstimatorLocked();
         }
@@ -396,33 +396,19 @@ bool AVFrameQueue::pushTransferredLocked(AVFrame* item) {
     }
 
     waitCancelled = false;
-
-    if (targetBufferedFrames == 0) {
-        while (!queue.empty()) {
-            AVFrame* droppedFrame = queue.front();
-            queue.pop();
-            recycleFrame(freeQueue, droppedFrame);
-            framesDroppedStat++;
-            overflowDropStat++;
-        }
-    }
-
     queue.push(item);
     recordArrivalLocked(std::chrono::steady_clock::now());
     pushesSincePop++;
     maxPushBurstStat = std::max(maxPushBurstStat, pushesSincePop);
 
-    if (targetBufferedFrames > 0 && queue.size() > limit) {
-        const size_t keepFrames = targetBufferedFrames + 1;
-        while (queue.size() > keepFrames) {
-            AVFrame* droppedFrame = queue.front();
-            queue.pop();
-            recycleFrame(freeQueue, droppedFrame);
-            framesDroppedStat++;
-            overflowDropStat++;
+    const bool trimMailbox = (targetBufferedFrames == 0 && queue.size() > 1);
+    const bool trimOverflow = (targetBufferedFrames > 0 && queue.size() > limit);
+    if (trimMailbox || trimOverflow) {
+        trimQueueLocked(overflowDropStat);
+        if (trimOverflow) {
+            resetArrivalRateEstimatorLocked();
+            playoutResyncNeeded = true;
         }
-        resetArrivalRateEstimatorLocked();
-        playoutResyncNeeded = true;
     }
 
     m_cv.notify_all();
@@ -491,14 +477,14 @@ void AVFrameQueue::resetArrivalRateEstimatorLocked() {
     adaptiveFrameInterval = std::chrono::nanoseconds::zero();
 }
 
-void AVFrameQueue::trimToPlayoutWindowLocked() {
+void AVFrameQueue::trimQueueLocked(size_t& reasonStat) {
     const size_t keepFrames = targetBufferedFrames + 1;
     while (queue.size() > keepFrames) {
         AVFrame* droppedFrame = queue.front();
         queue.pop();
         recycleFrame(freeQueue, droppedFrame);
         framesDroppedStat++;
-        pacingSkipStat++;
+        reasonStat++;
     }
 }
 
