@@ -289,6 +289,7 @@ DKVideoRenderer::~DKVideoRenderer() {
         queue.waitIdle();
     }
 
+    releaseFlightSlots();
     frameMappings.clear();
 #ifdef SUPPORT_UPSCALING
     releaseUpscalingResources();
@@ -873,6 +874,10 @@ void DKVideoRenderer::recordStaticCommands(AVFrame* frame) {
     };
 
     auto drawDecodePass = [&](const Transformation& transformState) {
+        // NVDEC writes NV12 surfaces asynchronously outside the 3D pipeline;
+        // invalidate GPU L2 and texture caches before sampling Y/UV planes.
+        cmdbuf.barrier(DkBarrier_None,
+                       DkInvalidateFlags_L2Cache | DkInvalidateFlags_Image);
         cmdbuf.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
         bindFullscreenState(fragmentShader);
         cmdbuf.bindTextures(DkStage_Fragment, 0,
@@ -978,6 +983,7 @@ void DKVideoRenderer::updateRenderState(int width, int height, AVFrame* frame) {
     }
 
     queue.waitIdle();
+    releaseFlightSlots();
 
     if (frameSizeChanged) {
         m_frame_width = frame->width;
@@ -1081,8 +1087,19 @@ void DKVideoRenderer::invalidateHardwareResources() {
     // (orange screen, #306). Drop them all; updateFrameMapping() rebuilds the
     // one the next frame needs, as it does when the frame size changes.
     queue.waitIdle();
+    releaseFlightSlots();
     frameMappings.clear();
     currentMappingIndex = -1;
+}
+
+void DKVideoRenderer::releaseFlightSlots() {
+    for (auto& slot : slotFlights) {
+        if (slot.pinnedFrame != nullptr) {
+            av_frame_free(&slot.pinnedFrame);
+        }
+        slot.pending = false;
+    }
+    flightSlot = 0;
 }
 
 void DKVideoRenderer::releaseImageSlots() {
@@ -1123,6 +1140,10 @@ uint64_t timeCount = 0;
 
 void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame,
                            int imageFormat) {
+    if (!frame) {
+        return;
+    }
+
     checkAndInitialize(width, height, frame);
     if (!m_is_initialized) {
         return;
@@ -1135,9 +1156,28 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
     }
 
     updateRenderState(width, height, frame);
+
+    auto& slot = slotFlights[flightSlot];
+    if (slot.pending) {
+        dkFenceWait(&slot.fence, -1);
+        slot.pending = false;
+    }
+    if (slot.pinnedFrame != nullptr) {
+        av_frame_unref(slot.pinnedFrame);
+    }
+
     updateFrameMapping(frame);
 
     if (cmdlist != 0) {
+        if (slot.pinnedFrame == nullptr) {
+            slot.pinnedFrame = av_frame_alloc();
+        }
+        if (slot.pinnedFrame != nullptr &&
+            av_frame_ref(slot.pinnedFrame, frame) < 0) {
+            brls::Logger::warning("{}: Failed to pin frame for GPU flight slot",
+                                  __PRETTY_FUNCTION__);
+        }
+
 #ifdef SUPPORT_UPSCALING
         if (m_dithering_enabled || m_upscaling_enabled || m_rcas_enabled) {
             const auto postProcessStart = PostProcessClock::now();
@@ -1155,7 +1195,6 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
             }
 
             const bool submittedPostProcess = submitUpscalingPresentPass();
-            vctx->queueFlush();
 
             if (submittedPostProcess) {
                 m_video_render_stats_progress.total_post_process_time +=
@@ -1164,14 +1203,16 @@ void DKVideoRenderer::draw(NVGcontext* vg, int width, int height, AVFrame* frame
             }
         } else {
             queue.submitCommands(cmdlist);
-            // Start the GPU on the video now instead of when the UI frame
-            // is submitted at the end of the draw.
-            vctx->queueFlush();
         }
 #else
         queue.submitCommands(cmdlist);
-        vctx->queueFlush();
 #endif
+        // Keep the NVTEGRA surface pinned until this slot fence completes,
+        // and flush immediately so the GPU starts on video before UI draw.
+        vctx->queueSignalFence(&slot.fence, false);
+        vctx->queueFlush();
+        slot.pending = true;
+        flightSlot = (flightSlot + 1) % slotFlights.size();
     }
 
     const uint64_t render_time = LiGetMillis() - before_render;

@@ -10,6 +10,8 @@
 #include <borealis/platforms/switch/switch_video.hpp>
 #include <nanovg/framework/CCmdMemRing.h>
 #include <nanovg/framework/CShader.h>
+#include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -40,6 +42,7 @@ class DKVideoRenderer : public IVideoRenderer {
     void releaseUpscalingResources();
     [[nodiscard]] bool submitUpscalingPresentPass();
 #endif
+    void releaseFlightSlots();
     void releaseImageSlots();
 
     bool m_is_initialized = false;
@@ -101,6 +104,15 @@ class DKVideoRenderer : public IVideoRenderer {
 
     std::vector<FrameMapping> frameMappings;
     int currentMappingIndex = -1;
+
+    struct SlotFlight {
+        DkFence fence{};
+        bool pending = false;
+        AVFrame* pinnedFrame = nullptr;
+    };
+
+    std::array<SlotFlight, brls::FRAMEBUFFERS_COUNT> slotFlights{};
+    size_t flightSlot = 0;
 
     int lumaTextureId = -1;
     int chromaTextureId = -1;

@@ -134,7 +134,11 @@ int main(int argc, char* argv[]) {
 
     // Set log level
     // We recommend to use INFO for real apps
+#ifndef NDEBUG
     brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
+#else
+    brls::Logger::setLogLevel(brls::LogLevel::LOG_INFO);
+#endif
 
     // Init the app and i18n
     if (!brls::Application::init()) {
