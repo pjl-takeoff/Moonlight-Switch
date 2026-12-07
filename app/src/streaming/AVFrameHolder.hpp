@@ -2,6 +2,8 @@
 
 #include "Singleton.hpp"
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include "Settings.hpp"
 #include <mutex>
@@ -19,6 +21,8 @@ public:
     bool push(AVFrame* item);
     bool pushTransferred(AVFrame* item);
     AVFrame* pop(bool* consumed = nullptr);
+    bool waitForFrame(std::chrono::milliseconds timeout);
+    void wakeWaiters();
     AVFrame* acquireWriteFrame();
     void recycleWriteFrame(AVFrame*& frame);
     void configure(size_t queueLimit, int streamFps, bool transferOwnershipEnabled, size_t capacityLimit = 0);
@@ -69,6 +73,9 @@ private:
     bool startupBuffering = true;
     bool playoutResyncNeeded = true;
     mutable std::mutex m_mutex;
+    std::condition_variable m_cv;
+    uint64_t wakeEpoch = 0;
+    bool waitCancelled = false;
     size_t fakeFrameUsedStat = 0;
     size_t framesDroppedStat = 0;
     size_t emptyQueueStat = 0;
@@ -111,6 +118,14 @@ class AVFrameHolder : public Singleton<AVFrameHolder> {
     void prepare(int streamFps, bool transferOwnership = false, size_t capacityLimit = 0)
     {
         m_frame_queue.configure(Settings::instance().frames_queue_size(), streamFps, transferOwnership, capacityLimit);
+    }
+
+    bool waitForFrame(std::chrono::milliseconds timeout) {
+        return m_frame_queue.waitForFrame(timeout);
+    }
+
+    void wakeWaiters() {
+        m_frame_queue.wakeWaiters();
     }
 
     void cleanup() {

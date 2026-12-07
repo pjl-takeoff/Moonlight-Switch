@@ -69,25 +69,7 @@ bool AVFrameQueue::push(AVFrame* item) {
         return false;
     }
 
-    queue.push(queuedFrame);
-    recordArrivalLocked(std::chrono::steady_clock::now());
-    pushesSincePop++;
-    maxPushBurstStat = std::max(maxPushBurstStat, pushesSincePop);
-
-    if (queue.size() > limit) {
-        const size_t keepFrames = targetBufferedFrames + 1;
-        while (queue.size() > keepFrames) {
-            AVFrame* droppedFrame = queue.front();
-            queue.pop();
-            recycleFrame(freeQueue, droppedFrame);
-            framesDroppedStat++;
-            overflowDropStat++;
-        }
-        resetArrivalRateEstimatorLocked();
-        playoutResyncNeeded = true;
-    }
-
-    return true;
+    return pushTransferredLocked(queuedFrame);
 }
 
 bool AVFrameQueue::pushTransferred(AVFrame* item) {
@@ -102,6 +84,27 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
 
     if (consumed) {
         *consumed = false;
+    }
+
+    if (targetBufferedFrames == 0) {
+        if (queue.empty()) {
+            if (bufferFrame) {
+                fakeFrameUsedStat++;
+                emptyQueueStat++;
+            }
+            return bufferFrame;
+        }
+
+        // Push drops stale queued frames in mailbox mode, so only the newest remains.
+        AVFrame* latest = queue.front();
+        queue.pop();
+        recycleFrame(freeQueue, bufferFrame);
+        bufferFrame = latest;
+
+        if (consumed) {
+            *consumed = true;
+        }
+        return bufferFrame;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -244,6 +247,29 @@ AVFrame* AVFrameQueue::pop(bool* consumed) {
     return bufferFrame;
 }
 
+bool AVFrameQueue::waitForFrame(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    if (!queue.empty()) {
+        return true;
+    }
+    if (waitCancelled || timeout <= std::chrono::milliseconds::zero()) {
+        return false;
+    }
+
+    const uint64_t epoch = wakeEpoch;
+    m_cv.wait_for(lock, timeout, [this, epoch]() {
+        return !queue.empty() || waitCancelled || wakeEpoch != epoch;
+    });
+
+    return !queue.empty() && !waitCancelled && wakeEpoch == epoch;
+}
+
+void AVFrameQueue::wakeWaiters() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ++wakeEpoch;
+    m_cv.notify_all();
+}
+
 AVFrame* AVFrameQueue::acquireWriteFrame() {
     std::lock_guard<std::mutex> lock(m_mutex);
     return acquireFrameLocked();
@@ -262,9 +288,10 @@ void AVFrameQueue::configure(
     limit = capacityFor(configuredDepth);
     if (capacityLimit)
         limit = std::min(limit, capacityLimit);
+    limit = std::max<size_t>(limit, 1);
     targetBufferedFrames =
         configuredDepth > 1 ? std::min<size_t>(configuredDepth - 1, 2) : 0;
-    targetBufferedFrames  = std::min(targetBufferedFrames, limit - 1);
+    targetBufferedFrames = std::min(targetBufferedFrames, limit - 1);
     transferOwnership = transferOwnershipEnabled;
     streamFps = configuredStreamFps;
     adaptiveFrameInterval = std::chrono::nanoseconds::zero();
@@ -277,6 +304,7 @@ void AVFrameQueue::configure(
     frameCredit = 0.0;
     startupBuffering = true;
     playoutResyncNeeded = true;
+    waitCancelled = false;
 }
 
 size_t AVFrameQueue::size() const {
@@ -367,12 +395,24 @@ bool AVFrameQueue::pushTransferredLocked(AVFrame* item) {
         return false;
     }
 
+    waitCancelled = false;
+
+    if (targetBufferedFrames == 0) {
+        while (!queue.empty()) {
+            AVFrame* droppedFrame = queue.front();
+            queue.pop();
+            recycleFrame(freeQueue, droppedFrame);
+            framesDroppedStat++;
+            overflowDropStat++;
+        }
+    }
+
     queue.push(item);
     recordArrivalLocked(std::chrono::steady_clock::now());
     pushesSincePop++;
     maxPushBurstStat = std::max(maxPushBurstStat, pushesSincePop);
 
-    if (queue.size() > limit) {
+    if (targetBufferedFrames > 0 && queue.size() > limit) {
         const size_t keepFrames = targetBufferedFrames + 1;
         while (queue.size() > keepFrames) {
             AVFrame* droppedFrame = queue.front();
@@ -385,6 +425,7 @@ bool AVFrameQueue::pushTransferredLocked(AVFrame* item) {
         playoutResyncNeeded = true;
     }
 
+    m_cv.notify_all();
     return true;
 }
 
@@ -484,6 +525,8 @@ void AVFrameQueue::cleanup() {
     frameCredit = 0.0;
     startupBuffering = true;
     playoutResyncNeeded = true;
+    ++wakeEpoch;
+    waitCancelled = true;
 
     if (bufferFrame) {
         av_frame_free(&bufferFrame);
@@ -493,4 +536,5 @@ void AVFrameQueue::cleanup() {
     freeFrameQueue(freeQueue);
     queue = {};
     freeQueue = {};
+    m_cv.notify_all();
 }
