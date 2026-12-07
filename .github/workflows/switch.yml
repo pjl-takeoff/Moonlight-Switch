@@ -19,10 +19,11 @@ jobs:
           - name: Switch 1
             platform: switch1
             image: devkitpro/devkita64:latest
-          - name: Switch 2
-            platform: switch2
-            # Matches the public ounce-devkit Dockerfile's devkitPro toolchain.
-            image: devkitpro/devkita64:20260219
+          # Disabled in fork: only Switch 1 homebrew target is built in CI.
+          # - name: Switch 2
+          #   platform: switch2
+          #   # Matches the public ounce-devkit Dockerfile's devkitPro toolchain.
+          #   image: devkitpro/devkita64:20260219
 
     container:
       image: ${{ matrix.image }}
