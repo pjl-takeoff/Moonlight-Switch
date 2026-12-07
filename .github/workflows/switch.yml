@@ -51,6 +51,10 @@ jobs:
         if: matrix.platform == 'switch1'
         run: dkp-pacman --noconfirm -R switch-enet
 
+      - name: Apply Switch 1 low-latency submodule patches
+        if: matrix.platform == 'switch1'
+        run: bash ./scripts/apply_switch1_patches.sh
+
       - name: Run cmake
         if: matrix.platform == 'switch1'
         continue-on-error: true

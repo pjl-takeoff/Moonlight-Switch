@@ -1,0 +1,75 @@
+diff --git a/src/PlatformStuff.c b/src/PlatformStuff.c
+index f5e5406..1299155 100644
+--- a/src/PlatformStuff.c
++++ b/src/PlatformStuff.c
+@@ -70,33 +70,42 @@ static void applySwitchThreadHints(const char* name) {
+         return;
+     }
+ 
++    // Horizon OS priority (lower = higher): 0x20 main > 0x26 net RX/TX > 0x28 decode/control > 0x2C default.
++    static const s32 kSwitchNetThreadPrio = 0x26;
++    static const s32 kSwitchDecodeThreadPrio = 0x28;
++
+     s32 preferredCore = -1;
+     u64 affinityMask = 0;
+-    if (R_FAILED(svcGetThreadCoreMask(&preferredCore, &affinityMask, CUR_THREAD_HANDLE))) {
+-        return;
+-    }
+-
+-    const int allowedCoreCount = countAllowedCores(affinityMask);
+-    if (allowedCoreCount <= 0) {
+-        return;
++    int allowedCoreCount = 0;
++    if (!R_FAILED(svcGetThreadCoreMask(&preferredCore, &affinityMask, CUR_THREAD_HANDLE))) {
++        allowedCoreCount = countAllowedCores(affinityMask);
+     }
+ 
+     int targetOrdinal = 0;
++    s32 targetPriority = -1;
+     if (strncmp(name, "VideoDec", 8) == 0) {
+         targetOrdinal = allowedCoreCount - 1;
++        targetPriority = kSwitchDecodeThreadPrio;
+     }
+     else if (strncmp(name, "VideoRecv", 9) == 0) {
+         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
++        targetPriority = kSwitchNetThreadPrio;
+     }
+     else if (strncmp(name, "AudioDec", 8) == 0) {
+         targetOrdinal = allowedCoreCount >= 2 ? allowedCoreCount - 2 : allowedCoreCount - 1;
++        targetPriority = kSwitchDecodeThreadPrio;
+     }
+     else if (strncmp(name, "AudioRecv", 9) == 0) {
+         targetOrdinal = 0;
++        targetPriority = kSwitchNetThreadPrio;
+     }
+-    else if (strncmp(name, "ControlRecv", 11) == 0 ||
+-             strncmp(name, "InputSend", 9) == 0) {
++    else if (strncmp(name, "ControlRecv", 11) == 0) {
+         targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
++        targetPriority = kSwitchDecodeThreadPrio;
++    }
++    else if (strncmp(name, "InputSend", 9) == 0) {
++        targetOrdinal = allowedCoreCount >= 3 ? 1 : 0;
++        targetPriority = kSwitchNetThreadPrio;
+     }
+     else if (strncmp(name, "VideoPing", 9) == 0 ||
+              strncmp(name, "AudioPing", 9) == 0 ||
+@@ -111,9 +120,15 @@ static void applySwitchThreadHints(const char* name) {
+         return;
+     }
+ 
+-    s32 targetCore = selectAllowedCore(affinityMask, targetOrdinal);
+-    if (targetCore >= 0 && targetCore != preferredCore) {
+-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, targetCore, (u32)affinityMask);
++    if (allowedCoreCount > 0) {
++        s32 targetCore = selectAllowedCore(affinityMask, targetOrdinal);
++        if (targetCore >= 0 && targetCore != preferredCore) {
++            svcSetThreadCoreMask(CUR_THREAD_HANDLE, targetCore, (u32)affinityMask);
++        }
++    }
++
++    if (targetPriority >= 0) {
++        svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)targetPriority);
+     }
+ }
+ #endif

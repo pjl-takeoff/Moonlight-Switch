@@ -1,0 +1,249 @@
+diff --git a/library/include/borealis/core/application.hpp b/library/include/borealis/core/application.hpp
+index 2b2d939..4ab3ecb 100644
+--- a/library/include/borealis/core/application.hpp
++++ b/library/include/borealis/core/application.hpp
+@@ -396,6 +396,8 @@ class Application
+ 
+     static void removeWatchedKeys(const BrlsKeyCombination key);
+ 
++    static void setPreFrameHook(std::function<void()> hook);
++
+   private:
+     inline static bool inited               = false;
+     inline static bool quitRequested        = false;
+@@ -465,6 +467,9 @@ class Application
+     inline static VoidEvent windowShouldCloseEvent;
+     inline static Event<bool> windowFocusChangedEvent;
+ 
++    inline static std::mutex preFrameHookMutex;
++    inline static std::function<void()> preFrameHook;
++
+     inline static std::mutex urlOpenMutex;
+     inline static std::vector<std::string> pendingUrlOpens;
+     inline static std::unordered_map<std::string, UrlOpenCallback> urlOpenHandlers;
+diff --git a/library/include/borealis/platforms/switch/switch_input.hpp b/library/include/borealis/platforms/switch/switch_input.hpp
+index 599dad3..7587797 100644
+--- a/library/include/borealis/platforms/switch/switch_input.hpp
++++ b/library/include/borealis/platforms/switch/switch_input.hpp
+@@ -23,6 +23,7 @@
+ #include <stop_token>
+ #include <thread>
+ #include <atomic>
++#include <mutex>
+ #include <borealis/core/input.hpp>
+ #include <borealis/platforms/switch/switch_mouse.hpp>
+ #include <borealis/platforms/switch/switch_half_joycon.hpp>
+@@ -65,6 +66,8 @@ class SwitchInputManager : public InputManager
+ 
+     void drawCursor(NVGcontext* vg) override;
+ 
++    void pollControllerSensors();
++
+     void clearVibration(int controller);
+     void setHalfJoyConMapping(HalfJoyConSide side, const HalfJoyConMapping& mapping);
+     void setHalfJoyConMappingEnabled(bool enabled);
+@@ -146,6 +149,10 @@ class SwitchInputManager : public InputManager
+     int cursorTexture = 0;
+     NVGpaint paint;
+     Point lastCursorPosition;
++    mutable std::recursive_mutex padMutex;
++    bool hasSensorSample         = false;
++    int lastSensorHandleIndex    = -1;
++    u64 lastSensorSamplingNumber = 0;
+     PadState padStateHandheld;
+     HidVibrationDeviceHandle m_vibration_device_handheld[2];
+     HidVibrationValue m_vibration_values_handheld[2];
+diff --git a/library/include/borealis/platforms/switch/switch_video.hpp b/library/include/borealis/platforms/switch/switch_video.hpp
+index 3a342b0..93efa0c 100644
+--- a/library/include/borealis/platforms/switch/switch_video.hpp
++++ b/library/include/borealis/platforms/switch/switch_video.hpp
+@@ -31,7 +31,7 @@ typedef Event _LibNXEvent; // "Event" alone clashes with brls::Event
+ namespace brls
+ {
+ 
+-static constexpr const unsigned FRAMEBUFFERS_COUNT = 3;
++static constexpr const unsigned FRAMEBUFFERS_COUNT = 2;
+ 
+ // deko3d video context
+ class SwitchVideoContext : public VideoContext
+diff --git a/library/lib/core/application.cpp b/library/lib/core/application.cpp
+index e834c64..322d99e 100644
+--- a/library/lib/core/application.cpp
++++ b/library/lib/core/application.cpp
+@@ -789,6 +789,14 @@ void Application::frame()
+     frameContext.fontStash  = &Application::fontStash;
+     frameContext.theme      = Application::getTheme();
+ 
++    std::function<void()> preFrameHook;
++    {
++        std::lock_guard<std::mutex> lock(Application::preFrameHookMutex);
++        preFrameHook = Application::preFrameHook;
++    }
++    if (preFrameHook)
++        preFrameHook();
++
+     // Begin frame and clear
+     videoContext->beginFrame();
+     videoContext->clear(Application::getTheme().getColor("brls/clear"));
+@@ -1340,6 +1348,12 @@ Event<bool>* Application::getWindowFocusChangedEvent()
+     return &Application::windowFocusChangedEvent;
+ }
+ 
++void Application::setPreFrameHook(std::function<void()> hook)
++{
++    std::lock_guard<std::mutex> lock(Application::preFrameHookMutex);
++    Application::preFrameHook = std::move(hook);
++}
++
+ void Application::registerUrlOpenHandler(std::string scheme, UrlOpenCallback callback)
+ {
+     scheme = normalizeUrlScheme(scheme);
+diff --git a/library/lib/platforms/switch/switch_input.cpp b/library/lib/platforms/switch/switch_input.cpp
+index e63b7fe..cc4fc0a 100644
+--- a/library/lib/platforms/switch/switch_input.cpp
++++ b/library/lib/platforms/switch/switch_input.cpp
+@@ -174,6 +174,7 @@ SwitchInputManager::~SwitchInputManager()
+ 
+ void SwitchInputManager::clearVibration(int controller)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     Logger::debug("Vibration clear #{}", controller);
+     hidInitializeVibrationDevices(m_vibration_device_handles[controller], 2, (HidNpadIdType)controller, HidNpadStyleTag_NpadJoyDual);
+     sendRumbleInternal(m_vibration_device_handles[controller], m_vibration_values[controller], 160.0f, 320.0f, 0.0f, 0.0f);
+@@ -181,6 +182,7 @@ void SwitchInputManager::clearVibration(int controller)
+ 
+ void SwitchInputManager::updateUnifiedControllerState(ControllerState* state)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     for (size_t i         = 0; i < _BUTTON_MAX; i++)
+         state->buttons[i] = false;
+ 
+@@ -225,6 +227,7 @@ void SwitchInputManager::updateUnifiedControllerState(ControllerState* state)
+ 
+ short SwitchInputManager::getControllersConnectedCount()
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     padUpdate(&this->padStateHandheld);
+     int extra       = padStateHandheld.active_handheld ? 1 : 0;
+     int controllers = extra;
+@@ -240,6 +243,7 @@ short SwitchInputManager::getControllersConnectedCount()
+ 
+ void SwitchInputManager::updateControllerState(ControllerState* state, int controller)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     padUpdate(&this->padStateHandheld);
+     if (controller == 0 && padStateHandheld.active_handheld)
+     {
+@@ -398,6 +402,7 @@ void SwitchInputManager::sendRumbleInternal(HidVibrationDeviceHandle vibration_d
+ 
+ void SwitchInputManager::sendRumble(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     padUpdate(&this->padStateHandheld);
+     if (controller == 0 && padStateHandheld.active_handheld)
+     {
+@@ -411,6 +416,7 @@ void SwitchInputManager::sendRumble(unsigned short controller, unsigned short lo
+ 
+ void SwitchInputManager::sendRumble(unsigned short controller, unsigned short lowFreqMotor, unsigned short highFreqMotor, unsigned short leftTriggerFreqMotor, unsigned short rightTriggerFreqMotor)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     padUpdate(&this->padStateHandheld);
+     if (controller == 0 && padStateHandheld.active_handheld)
+     {
+@@ -528,25 +534,42 @@ void SwitchInputManager::handleKeyboard()
+     }
+ }
+ 
+-void SwitchInputManager::handleControllerSensors()
++void SwitchInputManager::pollControllerSensors()
+ {
+-    HidSixAxisSensorState sixaxis = { 0 };
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
++    HidSixAxisSensorState sixaxis = {};
++    int sensorIndex               = -1;
+ 
+     uint64_t style_set = padGetStyleSet(&padsState[0]);
+     if (padStateHandheld.active_handheld)
+-        hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[0], &sixaxis, 1);
++        sensorIndex = 0;
+     else if (style_set & HidNpadStyleTag_NpadFullKey)
+-        hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[1], &sixaxis, 1);
++        sensorIndex = 1;
+     else if (style_set & HidNpadStyleTag_NpadJoyDual)
+     {
+         // For JoyDual, read from either the Left or Right Joy-Con depending on which is/are connected
+         u64 attrib = padGetAttributes(&padsState[0]);
+         if (attrib & HidNpadAttribute_IsLeftConnected)
+-            hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[2], &sixaxis, 1);
++            sensorIndex = 2;
+         else if (attrib & HidNpadAttribute_IsRightConnected)
+-            hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[3], &sixaxis, 1);
++            sensorIndex = 3;
+     }
+ 
++    if (sensorIndex < 0)
++        return;
++
++    if (hidGetSixAxisSensorStates(this->m_six_axis_sensor_handle[sensorIndex], &sixaxis, 1) == 0)
++        return;
++
++    if (this->hasSensorSample
++        && this->lastSensorHandleIndex == sensorIndex
++        && sixaxis.sampling_number == this->lastSensorSamplingNumber)
++        return;
++
++    this->hasSensorSample          = true;
++    this->lastSensorHandleIndex    = sensorIndex;
++    this->lastSensorSamplingNumber = sixaxis.sampling_number;
++
+     auto accelState = SensorEvent{
+         0,
+         SensorEventType::ACCEL,
+@@ -566,6 +589,11 @@ void SwitchInputManager::handleControllerSensors()
+         0 };
+     getControllerSensorStateChanged()->fire(accelState);
+     getControllerSensorStateChanged()->fire(gyroState);
++}
++
++void SwitchInputManager::handleControllerSensors()
++{
++    pollControllerSensors();
+     Application::setActiveEvent(true);
+ }
+ 
+@@ -757,6 +785,7 @@ void SwitchInputManager::hidInitializeKeyboardMap()
+ 
+ void SwitchInputManager::setHalfJoyConMapping(HalfJoyConSide side, const HalfJoyConMapping& mapping)
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     if (side == HalfJoyConSide::NONE)
+         return;
+     auto& target = halfMappings[side == HalfJoyConSide::LEFT ? 0 : 1];
+@@ -784,6 +813,7 @@ void SwitchInputManager::setHalfJoyConMappingEnabled(bool enabled)
+ 
+ bool SwitchInputManager::isHalfJoyConMappingActive(int controller) const
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     if (!halfMappingEnabled || controller < 0 || controller >= GAMEPADS_MAX)
+         return false;
+     if (padStateHandheld.active_handheld)
+@@ -797,6 +827,7 @@ bool SwitchInputManager::isHalfJoyConMappingActive(int controller) const
+ 
+ void SwitchInputManager::refreshHalfJoyConClaims()
+ {
++    std::lock_guard<std::recursive_mutex> lock(this->padMutex);
+     u32 combined                  = 0;
+     std::array<u64, 3> candidates = { };
+     if (halfMappingEnabled)
+diff --git a/library/lib/platforms/switch/switch_wrapper.c b/library/lib/platforms/switch/switch_wrapper.c
+index 83e154e..d80feb1 100644
+--- a/library/lib/platforms/switch/switch_wrapper.c
++++ b/library/lib/platforms/switch/switch_wrapper.c
+@@ -34,6 +34,7 @@ void userAppInit()
+     {
+         cfg.num_bsd_sessions = 12; // default is 3
+         cfg.sb_efficiency    = 8; // default is 4
++        cfg.udp_rx_buf_size = 1024U * 1024U;
+         socketInitialize(&cfg);
+     }
+     else
